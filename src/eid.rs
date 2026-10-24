@@ -18,24 +18,121 @@ const ENDPOINT_URI_SCHEME_IPN: u8 = 2;
 #[deprecated(note = "Please use EndpointID::none() instead")]
 pub const DTN_NONE: EndpointID = EndpointID::DtnNone(ENDPOINT_URI_SCHEME_DTN, 0);
 
-// TODO Implement RFC 9758
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+/// The scheme-specific part of an `ipn` EID (RFC 9758): a Fully-Qualified
+/// Node Number (FQNN), whose most significant 32 bits are the Allocator
+/// Identifier and least significant 32 bits the Node Number, and a Service
+/// Number. With the Default Allocator (0) the FQNN is the Node Number, as
+/// before RFC 9758.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IpnAddress(u64, u64);
 
+/// The Node Number that, with the Default Allocator, names the LocalNode
+/// (RFC 9758 §3.4.2): written `ipn:!.<service>`.
+pub const IPN_LOCAL_NODE: u32 = u32::MAX;
+
 impl IpnAddress {
+    /// `node` is a Fully-Qualified Node Number (a plain Node Number for the
+    /// Default Allocator).
     pub fn new(node: u64, service: u64) -> IpnAddress {
         IpnAddress(node, service)
     }
+    /// The three-component form: `ipn:<allocator>.<node>.<service>`.
+    pub fn with_allocator(allocator: u32, node: u32, service: u64) -> IpnAddress {
+        IpnAddress(((allocator as u64) << 32) | node as u64, service)
+    }
+    /// The Fully-Qualified Node Number.
     pub fn node_number(&self) -> u64 {
         self.0
     }
     pub fn service_number(&self) -> u64 {
         self.1
     }
+    /// The Allocator Identifier (0: the Default Allocator).
+    pub fn allocator(&self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+    /// The Node Number within its Allocator's.
+    pub fn node(&self) -> u32 {
+        self.0 as u32
+    }
+    /// The LocalNode (RFC 9758 §3.4.2): never to leave the node.
+    pub fn is_local_node(&self) -> bool {
+        self.allocator() == 0 && self.node() == IPN_LOCAL_NODE
+    }
 }
+
 impl fmt::Display for IpnAddress {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}.{}", self.0, self.1)
+        if self.is_local_node() {
+            write!(f, "!.{}", self.1)
+        } else if self.allocator() != 0 {
+            write!(f, "{}.{}.{}", self.allocator(), self.node(), self.1)
+        } else {
+            write!(f, "{}.{}", self.0, self.1)
+        }
+    }
+}
+
+/// RFC 9758 §6.1: two elements `[FQNN, service]` for the Default Allocator
+/// (RECOMMENDED), three `[allocator, node, service]` for any other.
+impl Serialize for IpnAddress {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.allocator() == 0 {
+            let mut seq = serializer.serialize_seq(Some(2))?;
+            seq.serialize_element(&self.0)?;
+            seq.serialize_element(&self.1)?;
+            seq.end()
+        } else {
+            let mut seq = serializer.serialize_seq(Some(3))?;
+            seq.serialize_element(&self.allocator())?;
+            seq.serialize_element(&self.node())?;
+            seq.serialize_element(&self.1)?;
+            seq.end()
+        }
+    }
+}
+
+/// RFC 9758 §6.2: either encoding, the same EID.
+impl<'de> Deserialize<'de> for IpnAddress {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct IpnVisitor;
+        impl<'de> Visitor<'de> for IpnVisitor {
+            type Value = IpnAddress;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an ipn address: [fqnn, service] or [allocator, node, service]")
+            }
+            fn visit_seq<V>(self, mut seq: V) -> Result<IpnAddress, V::Error>
+            where
+                V: SeqAccess<'de>,
+            {
+                let first: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let second: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                match seq.next_element::<u64>()? {
+                    None => Ok(IpnAddress(first, second)),
+                    Some(service) => {
+                        let (allocator, node) = (u32::try_from(first), u32::try_from(second));
+                        match (allocator, node, seq.next_element::<de::IgnoredAny>()?) {
+                            (Ok(a), Ok(n), None) => Ok(IpnAddress::with_allocator(a, n, service)),
+                            (_, _, Some(_)) => Err(de::Error::invalid_length(4, &self)),
+                            _ => Err(de::Error::custom(
+                                "an allocator or node number of 2^32 or more",
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+        deserializer.deserialize_seq(IpnVisitor)
     }
 }
 
@@ -76,7 +173,7 @@ pub enum EndpointIdError {
     UnknownScheme(String),
     #[error("invalid node number `{0}` for ipn address")]
     InvalidNodeNumber(u64),
-    #[error("wrong number of fields for ipn address, found `{0}` expected `2`")]
+    #[error("wrong number of fields for ipn address, found `{0}` expected `2` or `3`")]
     WrongNumberOfFieldsInIpn(usize),
     #[error("invalid service endpoint `{0}`")]
     InvalidService(String),
@@ -386,7 +483,11 @@ impl EndpointID {
     pub fn node_id(&self) -> Option<String> {
         match self {
             EndpointID::DtnNone(_, _) => None,
-            EndpointID::Ipn(_, ssp) => Some(format!("{}:{}.0", self.scheme(), ssp.node_number())),
+            EndpointID::Ipn(_, ssp) => Some(format!(
+                "{}:{}",
+                self.scheme(),
+                IpnAddress(ssp.node_number(), 0)
+            )),
             EndpointID::Dtn(_, ssp) => Some(format!("{}://{}/", self.scheme(), ssp.node_name())),
         }
     }
@@ -497,14 +598,19 @@ impl TryFrom<&str> for EndpointID {
                 EndpointID::with_dtn(ssp)
             }
             "ipn" => {
+                // RFC 9758 §4: [<allocator>.]<node>.<service>, or !.<service>
+                // for the LocalNode.
                 let fields: Vec<&str> = items[1].split('.').collect();
-                if fields.len() != 2 {
-                    return Err(EndpointIdError::WrongNumberOfFieldsInIpn(fields.len()));
-                }
-                let p1: u64 = fields[0].parse()?;
-                let p2: u64 = fields[1].parse()?;
-
-                EndpointID::with_ipn(p1, p2)
+                let addr = match fields.as_slice() {
+                    ["!", service] => IpnAddress::new(IPN_LOCAL_NODE as u64, service.parse()?),
+                    [node, service] => IpnAddress::new(node.parse()?, service.parse()?),
+                    [allocator, node, service] => {
+                        let (allocator, node): (u32, u32) = (allocator.parse()?, node.parse()?);
+                        IpnAddress::with_allocator(allocator, node, service.parse()?)
+                    }
+                    _ => return Err(EndpointIdError::WrongNumberOfFieldsInIpn(fields.len())),
+                };
+                EndpointID::with_ipn(addr.node_number(), addr.service_number())
             }
             _ => Err(EndpointIdError::UnknownScheme(items[0].to_owned())),
         }
@@ -635,5 +741,64 @@ mod tests {
         assert!(eid.validate().is_err());
         // accessors must not panic on malformed addresses
         let _ = (eid.node(), eid.node_id(), eid.service_name());
+    }
+
+    // RFC 9758
+    #[test_case("ipn:977000.100.1" => "ipn:977000.100.1" ; "when using an allocator")]
+    #[test_case("ipn:0.23.42" => "ipn:23.42" ; "when naming the default allocator")]
+    #[test_case("ipn:!.7" => "ipn:!.7" ; "when naming the local node")]
+    #[test_case("ipn:0.4294967295.7" => "ipn:!.7" ; "when naming the local node with digits")]
+    #[test_case("ipn:4294967296.1.1" => panics "" ; "when the allocator is 2^32")]
+    #[test_case("ipn:1.4294967296.1" => panics "" ; "when the node is 2^32")]
+    #[test_case("ipn:1.2.3.4" => panics "" ; "when giving four fields")]
+    fn rfc9758_text(eid: &str) -> String {
+        EndpointID::try_from(eid).unwrap().to_string()
+    }
+
+    #[test]
+    fn rfc9758_cbor_forms_are_one_eid() {
+        let three = EndpointID::try_from("ipn:977000.100.1").unwrap();
+        let bytes = serde_cbor::to_vec(&three).unwrap();
+        // [2, [977000, 100, 1]]: three elements for a non-default allocator.
+        assert_eq!(
+            bytes,
+            vec![
+                0x82, 0x02, 0x83, 0x1a, 0x00, 0x0e, 0xe8, 0x68, 0x18, 0x64, 0x01
+            ]
+        );
+        assert_eq!(serde_cbor::from_slice::<EndpointID>(&bytes).unwrap(), three);
+        // [2, [FQNN, 1]] names the same endpoint (§6.4).
+        let fqnn = (977000u64 << 32) | 100;
+        let two = serde_cbor::to_vec(&(2u8, (fqnn, 1u64))).unwrap();
+        assert_eq!(serde_cbor::from_slice::<EndpointID>(&two).unwrap(), three);
+        // The default allocator keeps the two-element form.
+        let default = EndpointID::try_from("ipn:23.42").unwrap();
+        assert_eq!(
+            serde_cbor::to_vec(&default).unwrap(),
+            vec![0x82, 0x02, 0x82, 0x17, 0x18, 0x2a]
+        );
+        // An allocator or node of 2^32 or more in three elements: invalid.
+        let bad = serde_cbor::to_vec(&(2u8, (1u64 << 32, 1u64, 1u64))).unwrap();
+        assert!(serde_cbor::from_slice::<EndpointID>(&bad).is_err());
+    }
+
+    #[test]
+    fn rfc9758_accessors() {
+        let EndpointID::Ipn(_, addr) = EndpointID::try_from("ipn:977000.100.1").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (addr.allocator(), addr.node(), addr.service_number()),
+            (977000, 100, 1)
+        );
+        assert!(!addr.is_local_node());
+        let EndpointID::Ipn(_, local) = EndpointID::try_from("ipn:!.7").unwrap() else {
+            panic!()
+        };
+        assert!(local.is_local_node());
+        assert_eq!(
+            EndpointID::try_from("ipn:977000.100.1").unwrap().node_id(),
+            Some("ipn:977000.100.0".into())
+        );
     }
 }

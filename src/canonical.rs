@@ -385,6 +385,10 @@ impl CanonicalBlock {
     pub fn data(&self) -> &CanonicalData {
         &self.data
     }
+    /// The block's data, taken out of it (a payload without a copy).
+    pub fn into_data(self) -> CanonicalData {
+        self.data
+    }
     pub fn set_data(&mut self, data: CanonicalData) {
         self.data = data;
     }
